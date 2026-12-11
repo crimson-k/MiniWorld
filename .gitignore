@@ -11,12 +11,16 @@ dist/
 .venv/
 venv/
 env/
+.env
+.env.*
+!.env.example
 
 # Tooling caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
+.huggingface/
 
 # Model weights and VAE downloads
 /checkpoints/
@@ -24,18 +28,36 @@ env/
 *.pth
 *.safetensors
 *.ckpt
+*.bin
+*.onnx
+/models/
+/pretrained/
 
 # Training and inference artifacts
 /outputs/
 /samples/
 /throughput/
 wandb/
+tensorboard/
+/runs/
+/results/
+/logs/
+/evaluation_runs/
 *.log
+*.log.*
+*.tmp
+*.incomplete
+pause.request
 
 # Local datasets and caches
 /data/
 /datasets/
 filter_cache/
+/cache/
+/latents/
+*.parquet
+*.hdf5
+*.h5
 
 # Project page: lives in the Zhao-Yian/zhao-yian.github.io repository,
 # served at https://zhao-yian.github.io/MiniWorld/

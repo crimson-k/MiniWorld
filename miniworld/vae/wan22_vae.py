@@ -779,26 +779,20 @@ class WanVAE_(nn.Module):
         x_recon = self.decode(mu, scale)
         return x_recon, mu
 
-    def encode(self, x, scale):
+    def encode(self, x, scale, *, chunk_frames=4):
+        if chunk_frames < 4 or chunk_frames % 4:
+            raise ValueError("Encoder chunk length must be a positive multiple of four")
         self.clear_cache()
         x = patchify(x, patch_size=2)
-        t = x.shape[2]
-        iter_ = 1 + (t - 1) // 4
-        for i in range(iter_):
-            self._enc_conv_idx = [0]
-            if i == 0:
-                out = self.encoder(
-                    x[:, :, :1, :, :],
-                    feat_cache=self._enc_feat_map,
-                    feat_idx=self._enc_conv_idx,
-                )
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
-                    feat_cache=self._enc_feat_map,
-                    feat_idx=self._enc_conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
+        end = 1 + 4 * ((x.shape[2] - 1) // 4)
+        groups = [(0, 1)]
+        # The first frame seeds the causal cache. Later calls can process
+        # multiple complete four-frame groups without changing downsample phase.
+        groups.extend((start, min(start + chunk_frames, end)) for start in range(1, end, chunk_frames))
+        out = torch.cat([
+            self.encoder(x[:, :, start:stop], feat_cache=self._enc_feat_map, feat_idx=[0])
+            for start, stop in groups
+        ], dim=2)
         mu, log_var = self.conv1(out).chunk(2, dim=1)
         if isinstance(scale[0], torch.Tensor):
             mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
@@ -1048,15 +1042,15 @@ class Wan2_2_VAE:
                 temperal_downsample=temperal_downsample,
             ).eval().requires_grad_(False).to(device))
 
-    def encode(self, videos):
+    def encode(self, videos, *, chunk_frames=4):
         try:
             with torch.amp.autocast(device_type='cuda', dtype=self.dtype):
                 if not isinstance(videos, list):
-                    return self.model.encode(videos, self.scale).float()
+                    return self.model.encode(videos, self.scale, chunk_frames=chunk_frames).float()
                 else:
                     return [
                         self.model.encode(u.unsqueeze(0),
-                                        self.scale).float().squeeze(0)
+                                        self.scale, chunk_frames=chunk_frames).float().squeeze(0)
                         for u in videos
                     ]
         except TypeError as e:

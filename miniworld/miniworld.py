@@ -23,7 +23,7 @@ modeling.
   * **Structured condition dropout** with a learned null embedding, for
     classifier-free guidance training.
 
-The forward signature is designed for ``miniworld.denoiser.Denoiser``.
+The forward signature is designed for ``miniworld.retrieve_clean_latent.Denoiser``.
 """
 
 from __future__ import annotations
@@ -202,7 +202,7 @@ class Attention(nn.Module):
         self,
         x: Tensor,
         rope: Optional[Callable] = None,
-        attn_mask: Optional[Tensor] = None,
+        attn_mask: Optional[Tensor | int] = None,
         past_kv: Optional[Tuple[Tensor, Tensor]] = None,
         return_kv: bool = False,
     ):
@@ -222,7 +222,18 @@ class Attention(nn.Module):
             k = torch.cat([k_past.to(dtype=k.dtype, device=k.device), k], dim=-2)
             v = torch.cat([v_past.to(dtype=v.dtype, device=v.device), v], dim=-2)
 
-        if attn_mask is None and past_kv is None:
+        if isinstance(attn_mask, int):
+            # Every query in a chunk sees all tokens through the end of that chunk.
+            # Unmasked FlashAttention on those prefixes implements the same mask.
+            q = q.transpose(1, 2).to(v.dtype)
+            k = k.transpose(1, 2).to(v.dtype)
+            v = v.transpose(1, 2)
+            chunk_outputs = []
+            for start in range(0, N, attn_mask):
+                end = start + attn_mask
+                chunk_outputs.append(flash_attn_func(q[:, start:end], k[:, :end], v[:, :end], causal=False))
+            x = torch.cat(chunk_outputs, dim=1).transpose(1, 2)
+        elif attn_mask is None and past_kv is None:
             # flash-attn fast path expects (B, N, num_heads, head_dim)
             q = q.transpose(1, 2).to(torch.bfloat16)
             k = k.transpose(1, 2).to(torch.bfloat16)
@@ -534,15 +545,20 @@ class MiniWorldBlock(nn.Module):
         shared_mod: Optional[Tensor],
         pose_mod: Optional[Tensor],
         feat_rope: Optional[Callable] = None,
-        attn_mask: Optional[Tensor] = None,
+        attn_mask: Optional[Tensor | int] = None,
         past_kv: Optional[Tuple[Tensor, Tensor]] = None,
         return_kv: bool = False,
     ):
         mod = self.modulation(emb, shared_mod, pose_mod)
+        token_shape = x.shape
+        per_frame = mod.shape[1] != x.shape[1]
+        if per_frame:
+            x = x.unflatten(1, (mod.shape[1], -1))
+            mod = mod.unsqueeze(2)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(6, dim=-1)
 
         attn_result = self.attn(
-            modulate(self.norm1(x), shift_msa, scale_msa),
+            modulate(self.norm1(x), shift_msa, scale_msa).reshape(token_shape),
             rope=feat_rope,
             attn_mask=attn_mask,
             past_kv=past_kv,
@@ -552,8 +568,9 @@ class MiniWorldBlock(nn.Module):
             attn_out, new_kv = attn_result
         else:
             attn_out, new_kv = attn_result, None
-        x = x + gate_msa * attn_out
+        x = x + gate_msa * attn_out.reshape_as(x)
         x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        x = x.reshape(token_shape)
         if return_kv:
             return x, new_kv
         return x
@@ -568,6 +585,11 @@ class FinalLayer(nn.Module):
 
     def forward(self, x: Tensor, emb: Tensor) -> Tensor:
         cond = self.adaLN_modulation(emb)
+        if cond.dim() == 3 and cond.shape[1] not in (1, x.shape[1]):
+            tokens = x.shape[1]
+            x = x.unflatten(1, (cond.shape[1], -1))
+            shift, scale = cond.unsqueeze(2).chunk(2, dim=-1)
+            return self.linear(modulate(self.norm(x), shift, scale)).reshape(x.shape[0], tokens, -1)
         if cond.dim() == 2:
             shift, scale = cond.chunk(2, dim=1)
         else:
@@ -765,8 +787,9 @@ class MiniWorldModel(nn.Module):
         dtype,
         cond_drop: Optional[Tensor],
         frame_offset: int = 0,
+        compact_time: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
-        """Return ``(emb_tok, shared_mod_tok, pose_mod_tok)`` all in per-token layout.
+        """Return conditioning in per-token layout, or per-frame for global conditioning.
 
         * ``emb_tok``       : ``(B, N, D)`` timestep(+action) embedding.
         * ``shared_mod_tok``: ``(B, N, 6D)`` shared AdaLN modulation, or None
@@ -822,6 +845,13 @@ class MiniWorldModel(nn.Module):
         # Applied unconditionally (part of the timestep pipeline; also helps the
         # pose / no-action paths). The 6D modulation deltas stay un-normed.
         t_emb = self.emb_norm(t_emb)
+
+        # Global action and time conditioning is constant over each spatial grid.
+        if compact_time and not per_token_t and self.pose_encoder is None:
+            if self.adaln_mode in ("adaln_lora", "fully_shared"):
+                shared = self.shared_mod(t_emb)
+                return t_emb, shared if action_mod is None else shared + action_mod, None
+            return t_emb, None, action_mod
 
         # ---- broadcast per-frame -> per-token -------------------------- #
         emb_tok = t_emb if per_token_t else t_emb[:, frame_ids, :]  # (B, N, D)
@@ -888,7 +918,9 @@ class MiniWorldModel(nn.Module):
         chunk_size = 1 if chunk_size is None else chunk_size
 
         attn_mask = None
-        if temporal_causal:
+        if temporal_causal and getattr(self, "chunk_flash_attention", False):
+            attn_mask = tokens_per_frame * chunk_size
+        elif temporal_causal:
             attn_mask = _build_temporal_chunkwise_attn_mask(
                 seq_len=n,
                 tokens_per_frame=tokens_per_frame,
@@ -901,10 +933,11 @@ class MiniWorldModel(nn.Module):
         emb_tok, shared_mod_tok, pose_mod_tok = self._build_conditioning(
             t, y, b, grid_t, n, frame_ids, x.device, x.dtype, cond_drop,
             frame_offset=frame_offset,
+            compact_time=getattr(self, "compact_time_conditioning", False),
         )
 
-        for block in self.blocks:
-            if self.use_checkpoint:
+        for index, block in enumerate(self.blocks):
+            if self.use_checkpoint and index % getattr(self, "checkpoint_stride", 1) == 0:
                 x = checkpoint(
                     block, x, emb_tok, shared_mod_tok, pose_mod_tok, self.feat_rope, attn_mask,
                     use_reentrant=True,

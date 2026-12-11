@@ -36,8 +36,8 @@ def _get_arg(args: Mapping[str, Any] | object, name: str, default: Any = None) -
     return getattr(args, name, default)
 
 
-def load_wan22_vae(args: Mapping[str, Any] | object) -> Wan2_2_VAE:
-    """Load a frozen WAN2.2 VAE on the current CUDA rank."""
+def load_wan22_vae(args: Mapping[str, Any] | object, *, device: torch.device | None = None) -> Wan2_2_VAE:
+    """Load a frozen WAN2.2 VAE on the requested device or the current rank."""
     checkpoint = _get_arg(args, "vae_checkpoint")
     if checkpoint is None:
         raise ValueError("vae_checkpoint is required")
@@ -45,7 +45,8 @@ def load_wan22_vae(args: Mapping[str, Any] | object) -> Wan2_2_VAE:
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"WAN2.2 VAE checkpoint not found: {checkpoint_path}")
 
-    device = torch.device(f"cuda:{get_rank_id()}" if torch.cuda.is_available() else "cpu")
+    if device is None:
+        device = torch.device(f"cuda:{get_rank_id()}" if torch.cuda.is_available() else "cpu")
     vae = Wan2_2_VAE(vae_pth=os.fspath(checkpoint_path), device=device)
     vae.model.requires_grad_(False)
     vae.model.eval()
@@ -53,11 +54,11 @@ def load_wan22_vae(args: Mapping[str, Any] | object) -> Wan2_2_VAE:
     return vae
 
 
-def vae_encode(vae: Wan2_2_VAE, video: torch.Tensor) -> torch.Tensor:
+def vae_encode(vae: Wan2_2_VAE, video: torch.Tensor, *, chunk_frames: int = 4) -> torch.Tensor:
     """Encode RGB video in ``[-1, 1]`` to WAN2.2 latents."""
     total_frames = video.shape[2]
     target_frames = ((total_frames - 1) // 4) * 4 + 1
-    return vae.encode(video[:, :, :target_frames])
+    return vae.encode(video[:, :, :target_frames], chunk_frames=chunk_frames)
 
 
 @torch.no_grad()

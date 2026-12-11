@@ -449,7 +449,8 @@ class Denoiser(nn.Module):
         cond_seq: torch.Tensor,
         history_len: int = 1,
         return_pred: bool = False,
-    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_clean_mask: bool = False,
+    ) -> torch.Tensor | Tuple[torch.Tensor, ...]:
         # ``history_len`` is accepted for API compatibility with train/sample CLI,
         # but training clean-context length is sampled via Mode A/B (see
         # ``_build_diffusion_forcing_timesteps``). Inference uses ``history_len``
@@ -490,13 +491,15 @@ class Denoiser(nn.Module):
         loss_mask = 1.0 - clean_mask  # 0 on clean frames, 1 on noisy frames
         v_loss = (diff * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1.0)
         v_loss = v_loss.mean()
-        if not return_pred:
+        if not (return_pred or return_clean_mask):
             return v_loss
 
-        x_pred = z + (1.0 - t_view) * v_pred
+        # z = clean - t * velocity under the velocity target above.
+        x_pred = z + t_view * v_pred
         clean_mask_5d = clean_mask.view(b, 1, t, 1, 1)
         x_pred = x_pred * (1.0 - clean_mask_5d) + latents * clean_mask_5d
-        return v_loss, x_pred.detach(), t_frame.max(dim=1).values.detach()
+        preview = (v_loss, x_pred, t_frame.max(dim=1).values.detach())
+        return (*preview, clean_mask) if return_clean_mask else preview
 
 
 class DiffusionForcingDenoiser(Denoiser):
@@ -506,18 +509,22 @@ class DiffusionForcingDenoiser(Denoiser):
         cond_seq: torch.Tensor,
         history_len: int = 1,
         return_pred: bool = False,
-    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_clean_mask: bool = False,
+    ) -> torch.Tensor | Tuple[torch.Tensor, ...]:
         """Run one diffusion-forcing training step.
 
         Returns the scalar loss, or ``(loss, x_pred, t_noise)`` when
-        ``return_pred`` is set: the detached ``(B, C, T, H, W)`` one-step clean
-        latent and the ``(B,)`` peak noise level, for logging videos.
+        ``return_pred`` is set. The ``(B, C, T, H, W)`` one-step clean latent
+        keeps its gradient path for auxiliary losses. The ``(B,)`` peak noise
+        level is detached for logging. With ``return_clean_mask``, the
+        ``(B, T)`` context mask is appended for time-aligned supervision.
         """
         return super().forward_diffusion_forcing(
             latents=latents,
             cond_seq=cond_seq,
             history_len=history_len,
             return_pred=return_pred,
+            return_clean_mask=return_clean_mask,
         )
 
     # ------------------------------------------------------------------
@@ -605,6 +612,8 @@ class DiffusionForcingDenoiser(Denoiser):
         stream_decoder=None,
         collect_stream_timing: bool = False,
         noise: Optional[torch.Tensor] = None,
+        joint_guidance=None,
+        joint_guidance_start: Optional[int] = None,
         **kwargs,
     ):
         """Streaming AR-diffusion with KV cache (position-bounded, renumbered from 0).
@@ -655,6 +664,8 @@ class DiffusionForcingDenoiser(Denoiser):
             noise: optional ``(B, C, >=total_len, H, W)`` initial noise; pass a
                 fixed tensor to make repeated rollouts comparable. Sampled from
                 the global RNG when omitted.
+            joint_guidance: optional correction on the generated part of an updating chunk.
+            joint_guidance_start: one-based denoising round within each chunk.
         """
         del kwargs
         device = latents.device
@@ -833,6 +844,14 @@ class DiffusionForcingDenoiser(Denoiser):
                 chunk_update_mask, total_chunks, max_chunks_in_window=inflight_chunks,
             )
 
+            guided_rounds = None
+            if joint_guidance is not None:
+                if joint_guidance_start is None or not 1 <= joint_guidance_start <= effective_steps:
+                    raise ValueError("Joint guidance start must be a valid one-based per-chunk denoising round")
+                guided_rounds = (chunk_update_mask & (
+                    chunk_update_mask.cumsum(dim=0) >= joint_guidance_start
+                )).tolist()
+                _print0(f"[Joint] inference guidance from round {joint_guidance_start}/{effective_steps} per chunk")
             num_outer_steps = t_chunk_sched.shape[0]
             self._set_last_eval_meta(
                 path="streaming",
@@ -1016,9 +1035,18 @@ class DiffusionForcingDenoiser(Denoiser):
                     else:
                         v_chunk = v_cond_pred[:, :, sl]
                     dt = (t_next_frame[:, sl] - t_frame[:, sl]).view(b, 1, -1, 1, 1)[:, :, :gl]
-                    z_global[:, :, gsl] = (
-                        z_global[:, :, gsl] - dt * v_chunk[:, :, :gl]
-                    )
+                    current = z_global[:, :, gsl]
+                    updated = current - dt * v_chunk[:, :, :gl]
+                    if guided_rounds is not None and guided_rounds[step][win_sc + lci]:
+                        first = max(gsl.start, ctx_len)
+                        if first < gsl.stop:
+                            offset = first - gsl.start
+                            sigma = t_frame[:, sl][:, offset:].view(b, 1, -1, 1, 1)
+                            updated[:, :, offset:] = joint_guidance(
+                                current[:, :, offset:], updated[:, :, offset:], v_chunk[:, :, offset:gl],
+                                sigma, first,
+                            )
+                    z_global[:, :, gsl] = updated
 
                 # Re-pin clean ctx frames (numerical safety; dt should already be
                 # 0 for them, but FP error can drift otherwise).

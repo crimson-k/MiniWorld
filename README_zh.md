@@ -404,7 +404,7 @@ ${SAMPLE_DIR}/throughput_timing.jsonl
 MiniWorld/
 ├── miniworld/
 │   ├── miniworld.py          # 块因果 Video DiT
-│   ├── denoiser.py           # AR 扩散与滚动 KV 生成
+│   ├── retrieve_clean_latent.py  # AR 扩散与滚动 KV 生成
 │   ├── train.py              # 训练入口
 │   ├── sample.py             # 流式推理入口
 │   ├── conditioning/         # 动作、位姿与轨迹条件

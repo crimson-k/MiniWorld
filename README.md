@@ -437,7 +437,7 @@ Each row reports first-chunk latency, steady end-to-end throughput, DiT throughp
 MiniWorld/
 ├── miniworld/
 │   ├── miniworld.py          # Block-causal Video DiT
-│   ├── denoiser.py           # AR diffusion and rolling-KV generation
+│   ├── retrieve_clean_latent.py  # AR diffusion and rolling-KV generation
 │   ├── train.py              # Training entry point
 │   ├── sample.py             # Streaming inference entry point
 │   ├── conditioning/         # Action, pose, and trajectory conditioning

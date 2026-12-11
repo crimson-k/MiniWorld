@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -20,7 +22,7 @@ from miniworld.conditioning.actions import ConditioningConfig, build_cond_seq_fo
 from miniworld.conditioning.trajectories import SUPPORTED_TRAJECTORIES, build_custom_trajectory, load_init_image
 from miniworld.data.droid import LeRobotActionDataset
 from miniworld.data.re10k import RealEstate10KDataset
-from miniworld.denoiser import DenoiserConfig, build_denoiser_from_mode
+from miniworld.retrieve_clean_latent import DenoiserConfig, build_denoiser_from_mode
 from miniworld.vae.codec import StreamingVAEDecoder, load_wan22_vae, print0, vae_encode
 
 
@@ -45,6 +47,11 @@ def write_video(path: str, frames: torch.Tensor, fps: int) -> None:
 def build_dataset(args: argparse.Namespace):
     """Build an evaluation dataset with deterministic clips."""
     num_raw_frames = 4 * (int(args.total_len) - 1) + 1
+    if args.dataset == "robotwin":
+        from miniworld.data.robotwin import RoboTwinDataset
+        return RoboTwinDataset(args.data_root, args.dataset_metadata_path, args.action_stat_path,
+                               (args.resize_h, args.resize_w), max_keep=args.sample_num_videos,
+                               joint_target_root=args.joint_target_root)
     if args.dataset == "droid":
         return LeRobotActionDataset(
             root=args.data_root,
@@ -56,7 +63,7 @@ def build_dataset(args: argparse.Namespace):
             action_norm="q01q99",
             randomize=False,
             color_aug=False,
-            require_success=True,
+            require_success=getattr(args, "action_require_success", True),
             max_keep=args.sample_num_videos,
         )
     return RealEstate10KDataset(
@@ -75,7 +82,7 @@ def build_dataset(args: argparse.Namespace):
 
 def resolve_conditioning(args: argparse.Namespace, dataset) -> None:
     """Populate conditioning dimensions on args."""
-    if args.dataset == "droid":
+    if args.dataset in ("droid", "robotwin"):
         args.use_action_cond = True
         args.use_pose_cond = False
         args.cond_dim = 4 * int(dataset.d_action)
@@ -106,9 +113,9 @@ def build_denoiser(args: argparse.Namespace):
 
 
 def read_checkpoint(path: str) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
-    """Read EMA weights and metadata without touching the model."""
+    """Read EMA weights when available, otherwise use the saved model weights."""
     ckpt = torch.load(path, map_location="cpu")
-    weights = ckpt.get("ema_model", ckpt.get("model"))
+    weights = ckpt.get("ema_model", ckpt.get("model", ckpt))
     if weights is None:
         raise ValueError(f"Checkpoint has neither ema_model nor model: {path}")
     return weights, ckpt.get("meta", {})
@@ -151,7 +158,7 @@ def resolve_wm_model(meta: Dict[str, object], args: argparse.Namespace) -> str:
 
 
 def load_weights(weights: Dict[str, torch.Tensor], denoiser: torch.nn.Module) -> None:
-    """Load EMA weights into the denoiser."""
+    """Load the selected checkpoint weights into the denoiser."""
     denoiser.load_state_dict(weights, strict=True)
     print0("[Checkpoint] loaded: all keys matched")
 
@@ -238,14 +245,19 @@ def iter_custom_re10k_batches(args: argparse.Namespace, device: torch.device) ->
 def parse_args() -> argparse.Namespace:
     """Parse public MiniWorld sampling arguments."""
     parser = argparse.ArgumentParser("Sample MiniWorld")
-    parser.add_argument("--dataset", choices=["droid", "re10k"], required=True)
+    parser.add_argument("--dataset", choices=["droid", "re10k", "robotwin"], required=True)
     parser.add_argument("--data_root", default=None)
     parser.add_argument("--pose_dir", default=None)
     parser.add_argument("--dataset_filter_cache_dir", default=None)
+    parser.add_argument("--dataset_metadata_path", default=None)
+    parser.add_argument("--action_stat_path", default=None)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--vae_checkpoint", required=True)
     parser.add_argument("--sample_dir", default="samples")
     parser.add_argument("--sample_num_videos", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--robotwin_shard_index", type=int, default=0)
+    parser.add_argument("--robotwin_shard_count", type=int, default=1)
 
     parser.add_argument(
         "--wm_model",
@@ -257,6 +269,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resize_w", type=int, default=320)
     parser.add_argument("--action_camera_views", default="exterior_image_1_left")
     parser.add_argument("--action_keys", default="cartesian_position,gripper_position")
+    parser.add_argument("--action_require_success", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--pose_enc_freq", type=int, default=15)
     parser.add_argument("--init_image", default=None)
     parser.add_argument("--init_pose", default=None)
@@ -313,18 +326,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stream_inflight_chunks", type=int, default=8)
     parser.add_argument("--stream_max_cache_chunks", type=int, default=24)
     parser.add_argument("--stream_sink_size", type=int, default=1)
+    parser.add_argument("--joint_guidance_strength", type=float, default=0.0)
+    parser.add_argument("--joint_guidance_start", type=int, help="One-based denoising round within each chunk")
+    parser.add_argument("--joint_readout_path")
+    parser.add_argument("--joint_target_root")
     parser.add_argument("--save_fps", type=int, default=8)
     parser.add_argument("--benchmark_stream_timing", action="store_true")
     parser.add_argument("--benchmark_no_save", action="store_true")
     args = parser.parse_args()
+    if args.dataset == "robotwin" and not (args.dataset_metadata_path and args.action_stat_path):
+        parser.error("RoboTwin requires --dataset_metadata_path and --action_stat_path")
+    if (args.joint_guidance_strength != 0.0 or args.joint_guidance_start is not None
+            or args.joint_readout_path or args.joint_target_root):
+        if (not 0 < args.joint_guidance_strength < float("inf") or args.dataset != "robotwin"
+                or (args.resize_w, args.resize_h) != (320, 240)
+                or not (args.joint_guidance_start and args.joint_readout_path and args.joint_target_root)):
+            parser.error("Joint guidance needs the 320x240 RoboTwin projections, readout, and a positive strength and start round")
+    if not 0 <= args.robotwin_shard_index < args.robotwin_shard_count:
+        parser.error("The shard index must be in [0, shard count).")
+    if args.robotwin_shard_count > 1 and (args.dataset != "robotwin" or args.seed is None):
+        parser.error("Sharded sampling requires RoboTwin and an explicit seed.")
     return args
 
 
 def main() -> None:
     """Run streaming sampling."""
     args = parse_args()
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    joint_reader = None
+    if args.joint_guidance_strength:
+        from miniworld.joint_supervision import bwm_joint_supervision, guide_joint_step
+        joint_reader = bwm_joint_supervision().load_joint_readout(args.joint_readout_path, device)
+        print0(f"[Joint] guidance_strength={args.joint_guidance_strength} start={args.joint_guidance_start}")
 
     use_custom_re10k = args.custom_camera_trajectory is not None
     if use_custom_re10k:
@@ -368,6 +404,12 @@ def main() -> None:
             latents = vae_encode(vae, rearrange(videos, "b t h w c -> b c t h w").contiguous())
             _, c_latent, t_latent, h_lat, w_lat = latents.shape
             sample_history_len = args.history_len
+            rollout_len = args.total_len
+            if args.dataset == "robotwin":
+                rollout_len = (actions.shape[1] // 4) + 1
+                full_latents = latents.new_zeros(latents.shape[0], c_latent, rollout_len, h_lat, w_lat)
+                full_latents[:, :, :1] = latents[:, :, :1]
+                latents, t_latent = full_latents, rollout_len
             if use_custom_re10k:
                 sample_history_len = SAMPLE_HISTORY_LEN
                 full_latents = latents.new_zeros(latents.shape[0], c_latent, int(args.total_len), h_lat, w_lat)
@@ -383,18 +425,30 @@ def main() -> None:
                 h_lat=h_lat,
                 w_lat=w_lat,
             )
+            if idx % args.robotwin_shard_count != args.robotwin_shard_index:
+                # Advance the same CUDA RNG draw as the original serial rollout.
+                noise_len = min(rollout_len, latents.shape[2], cond_seq.shape[1])
+                torch.randn(latents.shape[0], c_latent, noise_len, h_lat, w_lat,
+                            device=latents.device, dtype=latents.dtype)
+                continue
+            joint_guidance = None
+            if joint_reader is not None:
+                targets = {key: value.to(device) for key, value in batch["joint_targets"].items()}
+                joint_guidance = partial(guide_joint_step, joint_reader, targets, strength=args.joint_guidance_strength)
             stream_decoder = StreamingVAEDecoder(vae)
             start = time.perf_counter()
             result = denoiser.generate_eval_latents_streaming(
                 latents,
                 cond_seq,
-                total_len=args.total_len,
+                total_len=rollout_len,
                 history_len=sample_history_len,
                 max_cache_chunks=args.stream_max_cache_chunks,
                 inflight_chunks=args.stream_inflight_chunks,
                 sink_frames=args.stream_sink_size,
                 stream_decoder=stream_decoder,
                 collect_stream_timing=args.benchmark_stream_timing,
+                joint_guidance=joint_guidance,
+                joint_guidance_start=args.joint_guidance_start,
             )
             gen_sec = time.perf_counter() - start
             pred_latents, pred_rgb = result
@@ -406,8 +460,21 @@ def main() -> None:
 
         if not args.benchmark_no_save:
             video = ((pred_rgb[0].permute(1, 2, 3, 0).clamp(-1, 1) + 1.0) * 127.5).to(torch.uint8)
-            write_video(os.fspath(pred_root / f"sample_{idx:04d}.mp4"), video, fps=args.save_fps)
-            print0(f"[Sample] wrote sample_{idx:04d}.mp4")
+            relative = Path(f"sample_{idx:04d}.mp4")
+            if args.dataset == "robotwin":
+                relative = Path(batch["task"][0]) / f"episode{int(batch['source_episode_index'][0])}.mp4"
+            if args.dataset == "robotwin":
+                target = pred_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                h, w = video.shape[1:3]
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                "-s", f"{w}x{h}", "-r", str(args.save_fps), "-i", "pipe:0",
+                                "-an", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                "-movflags", "+faststart", str(target)],
+                               input=video.cpu().contiguous().numpy().tobytes(), check=True)
+            else:
+                write_video(os.fspath(pred_root / relative), video, fps=args.save_fps)
+            print0(f"[Sample] wrote {relative}")
 
     if timing_rows:
         timing_path = sample_root / "throughput_timing.jsonl"

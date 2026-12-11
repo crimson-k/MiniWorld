@@ -36,6 +36,30 @@ def build_cond_seq_from_actions(actions: torch.Tensor) -> torch.Tensor:
     return cond
 
 
+def adapt_droid_actions(weights, initialized, mode):
+    """Prepare DROID action tensors for four groups of dual-arm inputs."""
+    action_inputs = ("net.action_encoder.to_emb.0.weight", "net.action_encoder.to_mod.0.weight")
+    null_key = "net.null_action"
+    if weights[null_key].shape[-1] != 28 or initialized[null_key].shape[-1] != 56:
+        raise ValueError("Expected a 7-D DROID checkpoint and a 14-D RoboTwin model.")
+
+    adapted = dict(weights)
+    if mode == "fresh":
+        for key, value in initialized.items():
+            if key == null_key or key.startswith("net.action_encoder."):
+                adapted[key] = value
+        return adapted
+
+    if mode != "expand":
+        raise ValueError(f"Unknown RoboTwin action initialization: {mode}")
+    for key in action_inputs + (null_key,):
+        old = weights[key]
+        grouped = old.reshape(*old.shape[:-1], 4, 7)
+        doubled = torch.cat((grouped, grouped), dim=-1).flatten(-2)
+        adapted[key] = doubled if key == null_key else doubled.mul_(0.5)
+    return adapted
+
+
 def build_cond_seq_for_batch(
     *,
     cfg: ConditioningConfig,
