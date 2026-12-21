@@ -53,13 +53,17 @@ def prefetch_latents(batches, encode, *, encoder_device, model_device):
             with torch.cuda.stream(source_copy), torch.cuda.stream(model_copy):
                 source_copy.wait_event(done)
                 model_latents = latents.to(model_device, non_blocking=True)
-                model_condition = condition.to(model_device, non_blocking=True)
+                parts = condition if isinstance(condition, tuple) else (condition,)
+                moved = tuple(x.to(model_device, non_blocking=True) for x in parts)
+                model_condition = moved if isinstance(condition, tuple) else moved[0]
                 latents.record_stream(source_copy)
-                condition.record_stream(source_copy)
+                for x in parts:
+                    x.record_stream(source_copy)
                 copied = model_copy.record_event()
             training_stream.wait_event(copied)
             model_latents.record_stream(training_stream)
-            model_condition.record_stream(training_stream)
+            for x in moved:
+                x.record_stream(training_stream)
             yield step, (model_latents, model_condition, None, joint_targets)
     finally:
         stop.set()

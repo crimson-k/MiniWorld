@@ -29,6 +29,7 @@ The forward signature is designed for ``miniworld.retrieve_clean_latent.Denoiser
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -66,6 +67,7 @@ def _build_temporal_chunkwise_attn_mask(
     return float_mask
 
 
+@lru_cache(maxsize=4)
 def _build_cached_block_causal_mask(
     n_past: int,
     n_cur: int,
@@ -817,7 +819,8 @@ class MiniWorldModel(nn.Module):
         drop_mask = self._resolve_drop_mask(b, device, cond_drop)  # (B,) bool or None
 
         # ---- action -> fold into timestep / modulation stream ---------- #
-        if self.action_encoder is not None:
+        # Stage I supplies geometry through VACE only, in both full and cached passes.
+        if self.action_encoder is not None and getattr(self, "vace", None) is None:
             null = self.null_action.to(device=device, dtype=dtype)
             if y is None:
                 y = null.expand(b, grid_t, -1)
@@ -936,6 +939,9 @@ class MiniWorldModel(nn.Module):
             compact_time=getattr(self, "compact_time_conditioning", False),
         )
 
+        branch = getattr(self, "vace", None)
+        if branch is not None:
+            control = branch.initial(x, 0)
         for index, block in enumerate(self.blocks):
             if self.use_checkpoint and index % getattr(self, "checkpoint_stride", 1) == 0:
                 x = checkpoint(
@@ -944,6 +950,19 @@ class MiniWorldModel(nn.Module):
                 )
             else:
                 x = block(x, emb_tok, shared_mod_tok, pose_mod_tok, self.feat_rope, attn_mask)
+            if branch is not None and index in branch.layers:
+                j = branch.layers.index(index)
+                args = (control, emb_tok, shared_mod_tok, pose_mod_tok, self.feat_rope, attn_mask)
+                if self.use_checkpoint and index % self.checkpoint_stride == 0:
+                    control = checkpoint(branch.blocks[j], *args, use_reentrant=False)
+                else:
+                    control = branch.blocks[j](*args)
+                x = x + branch.after[j](control)
+            # One-based 18, after the block, before any following attention.
+            if index == 17 and hasattr(self, "motion18"):
+                x = self.motion18.inject(x, 0)
+            if hasattr(self, "object_memory") and index in self.vace.layers:
+                x = self.object_memory.read(x, index)
 
         # final layer uses the per-frame(-broadcast) timestep embedding
         x = self.final_layer(x, emb_tok)
@@ -952,7 +971,14 @@ class MiniWorldModel(nn.Module):
 
     # ------------------------------------------------------------------ #
     @torch.no_grad()
-    def forward_with_cache(
+    def forward_with_cache(self, *args, **kwargs):
+        return self._window_forward(*args, **kwargs)
+
+    def reconstruct_image(self, z, t):
+        # Training only. Same DiT, with no preceding KV or visual action input.
+        return self._window_forward(z, t, reconstruct=True)[0]
+
+    def _window_forward(
         self,
         x: Tensor,
         t: Tensor,
@@ -962,6 +988,8 @@ class MiniWorldModel(nn.Module):
         return_kv: bool = False,
         chunk_size: int = 1,
         cond_drop: Optional[Tensor] = None,
+        render_start: int = 0,
+        reconstruct: bool = False,
     ):
         """Streaming forward with optional KV cache injection (RoPE-only)."""
         b, c_in, t_cur, h_in, w_in = x.shape
@@ -978,9 +1006,10 @@ class MiniWorldModel(nn.Module):
         n_cur = grid_t_cur * tokens_per_frame
         assert x.shape[1] == n_cur, f"patch embed produced {x.shape[1]} tokens, expected {n_cur}"
 
+        cache_depth = getattr(self, "cache_depth", self.depth)
         if past_kv_list is None:
-            past_kv_list = [None] * self.depth
-        assert len(past_kv_list) == self.depth
+            past_kv_list = [None] * cache_depth
+        assert len(past_kv_list) == cache_depth
 
         n_past = 0
         first_past = next((kv for kv in past_kv_list if kv is not None), None)
@@ -1009,7 +1038,11 @@ class MiniWorldModel(nn.Module):
             frame_offset=int(current_position_offset),
         )
 
-        new_kv_list: List[Optional[Tuple[Tensor, Tensor]]] = [None] * self.depth
+        new_kv_list: List[Optional[Tuple[Tensor, Tensor]]] = [None] * cache_depth
+        branch = None if reconstruct else getattr(self, "vace", None)
+        if branch is not None:
+            # Absolute action index stays distinct from the sliding RoPE offset.
+            control = branch.initial(x, render_start)
         for idx, block in enumerate(self.blocks):
             out = block(
                 x, emb_tok, shared_mod_tok, pose_mod_tok, feat_rope_current, attn_mask,
@@ -1019,6 +1052,19 @@ class MiniWorldModel(nn.Module):
                 x, new_kv_list[idx] = out
             else:
                 x = out
+            if branch is not None and idx in branch.layers:
+                j = branch.layers.index(idx)
+                result = branch.blocks[j](control, emb_tok, shared_mod_tok, pose_mod_tok,
+                                          feat_rope_current, attn_mask, past_kv_list[self.depth+j], return_kv)
+                if return_kv:
+                    control, new_kv_list[self.depth+j] = result
+                else:
+                    control = result
+                x = x + branch.after[j](control)
+            if idx == 17 and hasattr(self, "motion18"):
+                x = self.motion18.inject(x, render_start)
+            if hasattr(self, "object_memory") and idx in self.vace.layers:
+                x = self.object_memory.read(x, idx, reconstruct=reconstruct)
 
         x = self.final_layer(x, emb_tok)
         c_out = self.out_channels

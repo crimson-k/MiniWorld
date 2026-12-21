@@ -114,7 +114,7 @@ def build_denoiser(args: argparse.Namespace):
 
 def read_checkpoint(path: str) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
     """Read EMA weights when available, otherwise use the saved model weights."""
-    ckpt = torch.load(path, map_location="cpu")
+    ckpt = torch.load(path, map_location="cpu", mmap=True) if os.getenv("MW_EVAL_MMAP") == "1" else torch.load(path, map_location="cpu")
     weights = ckpt.get("ema_model", ckpt.get("model", ckpt))
     if weights is None:
         raise ValueError(f"Checkpoint has neither ema_model nor model: {path}")
@@ -256,6 +256,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sample_dir", default="samples")
     parser.add_argument("--sample_num_videos", type=int, default=8)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--robotwin_work_queue", action="store_true", help="Cooperate on one seeded held-out manifest; never replace finished videos.")
+    parser.add_argument("--appearance_keys",nargs="+",help="Select training examples by task/episode while preserving the full manifest RNG sequence.")
+    parser.add_argument("--appearance_train_pairs",action="store_true",help="Create train-only reconstruction pairs, never benchmark scores.")
+    parser.add_argument("--memory_probe", choices=["off","anchor","exclude_arm"])
+    parser.add_argument("--episode_subset", type=int, nargs="+", help="Seed-preserving RoboTwin command subset by unique source ID")
     parser.add_argument("--robotwin_shard_index", type=int, default=0)
     parser.add_argument("--robotwin_shard_count", type=int, default=1)
 
@@ -326,6 +331,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stream_inflight_chunks", type=int, default=8)
     parser.add_argument("--stream_max_cache_chunks", type=int, default=24)
     parser.add_argument("--stream_sink_size", type=int, default=1)
+    parser.add_argument("--dreamtrue_frames", type=Path)
+    parser.add_argument("--pointworld_forecast",type=Path)
+    parser.add_argument("--pointworld_mode",choices=("paired","off","fk"),default="paired")
+    parser.add_argument("--canonical_dir", type=Path)
+    parser.add_argument("--surface_dir", type=Path)
+    parser.add_argument("--asset_contours", type=Path)
+    parser.add_argument("--appearance_cache_output", type=Path, help="Capture generated frames before H.264 for a separate restoration pass")
+    parser.add_argument("--appearance_reference", type=Path, help="Predicted first-pass references; never benchmark GT")
+    parser.add_argument("--appearance_method", choices=("rgb","latent","balanced","residual","projected","inverted","transport","paired"))
+    parser.add_argument("--appearance_cap", type=float)
+    parser.add_argument("--appearance_start", type=int, default=13)
+    parser.add_argument("--asset_strength", type=float)
     parser.add_argument("--joint_guidance_strength", type=float, default=0.0)
     parser.add_argument("--joint_guidance_start", type=int, help="One-based denoising round within each chunk")
     parser.add_argument("--joint_readout_path")
@@ -375,11 +392,82 @@ def main() -> None:
 
     vae = load_wan22_vae(args)
     weights, meta = read_checkpoint(args.checkpoint)
+    if args.dataset == "robotwin" and (meta.get("robotwin_input") or "robotwin_eef_v1") != dataset.action_type:
+        raise ValueError("Checkpoint and dataset use different action types. Check --action_stat_path.")
+    if args.dataset == "robotwin" and dataset.commands:
+        if args.appearance_train_pairs:
+            if not Path(args.sample_dir).name.startswith("train_") or any(r.get("split")!="train" for r in dataset.episodes):
+                raise ValueError("Restoration pairs must be made from train split in a train_ directory")
+        elif any(r.get("split") != "test" for r in dataset.episodes):
+            raise ValueError("Command benchmark requires held-out trajectories")
+        if meta.get("action_digest") != dataset.action_digest:
+            raise ValueError("Normalization or trajectory version differs from training")
+        if args.joint_target_root or args.joint_guidance_strength:
+            raise ValueError("Command inference cannot use future measured joint targets")
     args.latent_frames = resolve_latent_frames(weights, meta, args)
     args.wm_model = resolve_wm_model(meta, args)
     print0(f"[Checkpoint] {args.checkpoint}: wm_model={args.wm_model}, latent_frames={args.latent_frames}")
     denoiser = build_denoiser(args).to(device).eval()
+    if meta.get("dreamtrue"):
+        if (args.dataset != "robotwin" or not args.dreamtrue_frames or args.joint_target_root
+                or args.cfg_scale != 1.0 or args.joint_guidance_strength):
+            raise ValueError("DreamTrue requires action renders, CFG=1 and no joint targets.")
+        from miniworld.dreamtrue import RENDER_CONDITION, attach, encode_render, render_timeline
+        if not dataset.commands or meta.get("render_condition") != RENDER_CONDITION:
+            raise ValueError("Expected a head-camera render-only Stage I checkpoint")
+        dataset.render_root = args.dreamtrue_frames
+        attach(denoiser.net, meta["dreamtrue"])
+        if meta.get("pointworld_version"):
+            from miniworld.pointworld_condition import Forecast, attach as attach_motion, VERSION as pw_version, DIGEST as pw_digest
+            if not args.pointworld_forecast or meta["pointworld_version"]!=pw_version or meta["pointworld_data"]!=pw_digest:
+                raise ValueError("Missing/mismatched command forecast")
+            assert not dataset.num_frames and args.history_len==1 and args.cfg_scale==1.
+            motion_source=Forecast(args.pointworld_forecast,dataset,"test",args.pointworld_mode)
+            attach_motion(denoiser.net,device,mode=args.pointworld_mode)
+        if meta.get("canonical_memory"):
+            from miniworld.canonical_memory import CanonicalMemory,Packets,VERSION
+            assert meta["canonical_memory"]==VERSION and args.canonical_dir and not dataset.num_frames
+            assert args.df_chunk_size==2 and args.num_sampling_steps==24 and args.df_ardiff_step==6
+            packets=Packets(args.canonical_dir,dataset,"test")
+            assert packets.parents==meta["canonical_parents"]
+            atlas=CanonicalMemory(denoiser.net.vace.patch.out_features).to(device)
+            denoiser.net.vace.atlas=atlas
+        if meta.get("surface_version"):
+            from miniworld.surface_condition import VERSION, register_inputs, attach_surface, inject
+            if VERSION!=meta["surface_version"] or not args.surface_dir or dataset.num_frames:
+                raise ValueError("D needs matching command-only test surfaces and full rollouts")
+            register_inputs(dataset,args.surface_dir,"test",meta["surface_parents"])
+            attach_surface(denoiser.net)
+        if meta.get("object_memory"):
+            from miniworld.object_memory import VERSION, attach_memory
+            if meta["object_memory"] != VERSION:
+                raise ValueError("Unknown object memory checkpoint")
+            attach_memory(denoiser.net)
+            if meta.get("local_appearance"):
+                from miniworld.local_appearance import enable_local
+                enable_local(denoiser.net.object_memory)
+        denoiser.eval()
     load_weights(weights, denoiser)
+    del weights
+    if args.memory_probe:
+        if not meta.get("object_memory"):
+            raise ValueError("Memory probe requires a memory model")
+        denoiser.net.object_memory.probe_mode = args.memory_probe
+    if args.appearance_keys:
+        if not (args.appearance_train_pairs and args.robotwin_work_queue and meta.get("dreamtrue")) or args.episode_subset:
+            raise ValueError("Qualified keys are for development-only rendering")
+        ordered_keys = [f"{r['task']}/{int(r['source_episode_index'])}" for r in dataset.episodes]
+        allowed = {i for i, key in enumerate(ordered_keys) if key in args.appearance_keys}
+        if not allowed or len(allowed) != len(args.appearance_keys):
+            raise ValueError("Unknown or duplicate development key")
+    if args.episode_subset:
+        if not args.robotwin_work_queue or not meta.get("dreamtrue"):
+            raise ValueError("Subset evaluation requires the seeded DreamTrue work queue")
+        selected = set(args.episode_subset)
+        ids = [int(r['source_episode_index']) for r in dataset.episodes]
+        if not all(ids.count(i)==1 for i in selected):
+            raise ValueError("Source IDs must identify unique episodes on this split")
+        last_idx=max(i for i,n in enumerate(ids) if n in selected)
     if int(meta.get("trained_num_frames", 0)) > 0:
         denoiser.trained_num_frames = int(meta["trained_num_frames"])
     warn_on_timestep_shift_mismatch(meta, denoiser)
@@ -389,7 +477,36 @@ def main() -> None:
     pred_root.mkdir(parents=True, exist_ok=True)
     timing_rows = []
 
+    if args.robotwin_work_queue:
+        import fcntl
+        if (args.dataset != "robotwin" or args.seed is None or args.benchmark_no_save
+                or args.robotwin_shard_count != 1 or args.joint_guidance_strength):
+            raise ValueError("Shared queue needs seeded unguided RoboTwin evaluation with video output")
+        # Training pairs use disjoint manifests. Index 0 in one shard must not lock a different episode.
+        lock_file = ".episode_locks" if not args.appearance_train_pairs else ".pairs_"+Path(args.dataset_metadata_path).stem
+        queue = (sample_root / lock_file).open("a+b")
+        def pending_batches():
+            # Infer noise shape and dtype once from this checkpoint's actual first frame.
+            # Later completed episodes need neither RGB reads nor action render loading.
+            for i, row in enumerate(dataset.episodes):
+                f = pred_root / row["task"] / f"episode{int(row['source_episode_index'])}.mp4"
+                if args.appearance_keys and i > max(allowed):
+                    break
+                if args.episode_subset and i>last_idx:
+                    break
+                missing = args.episode_subset and int(row['source_episode_index']) not in selected
+                if args.appearance_keys and i not in allowed:
+                    missing = True
+                if i and meta.get("dreamtrue") and (missing or f.is_file()):
+                    yield None
+                else:
+                    yield torch.utils.data.default_collate([dataset[i]])
+        dataloader = pending_batches()
     for idx, batch in enumerate(dataloader):
+        if batch is None and args.robotwin_work_queue:
+            count = (dataset.episodes[idx]["raw_length"] - 1) // 4 + 1
+            torch.randn(1, c_latent, count, h_lat, w_lat, device=latents.device, dtype=latents.dtype)
+            continue
         if idx >= args.sample_num_videos:
             break
         videos = batch["videos"].to(device)
@@ -406,7 +523,8 @@ def main() -> None:
             sample_history_len = args.history_len
             rollout_len = args.total_len
             if args.dataset == "robotwin":
-                rollout_len = (actions.shape[1] // 4) + 1
+                steps = batch["render"].shape[1]-1 if meta.get("dreamtrue") else actions.shape[1]
+                rollout_len = (steps // 4) + 1
                 full_latents = latents.new_zeros(latents.shape[0], c_latent, rollout_len, h_lat, w_lat)
                 full_latents[:, :, :1] = latents[:, :, :1]
                 latents, t_latent = full_latents, rollout_len
@@ -416,25 +534,77 @@ def main() -> None:
                 full_latents[:, :, :1] = latents[:, :, :1]
                 latents = full_latents
                 t_latent = int(args.total_len)
-            cond_cfg = ConditioningConfig(args.use_pose_cond, args.use_action_cond, args.pose_enc_freq)
-            cond_seq = build_cond_seq_for_batch(
-                cfg=cond_cfg,
-                poses=poses,
-                actions=actions,
-                t_latent=t_latent,
-                h_lat=h_lat,
-                w_lat=w_lat,
-            )
-            if idx % args.robotwin_shard_count != args.robotwin_shard_index:
+            if meta.get("dreamtrue"):
+                cond_seq = render_timeline(latents, batch["render"])
+                if args.robotwin_work_queue:
+                    assert rollout_len == (dataset.episodes[idx]["raw_length"] - 1) // 4 + 1
+            else:
+                cond_cfg = ConditioningConfig(args.use_pose_cond, args.use_action_cond, args.pose_enc_freq)
+                cond_seq = build_cond_seq_for_batch(
+                    cfg=cond_cfg,
+                    poses=poses,
+                    actions=actions,
+                    t_latent=t_latent,
+                    h_lat=h_lat,
+                    w_lat=w_lat,
+                )
+            skip = idx % args.robotwin_shard_count != args.robotwin_shard_index
+            if args.appearance_keys and idx not in allowed:
+                skip = True
+            if args.episode_subset and int(batch["source_episode_index"][0]) not in selected:
+                skip = True
+            if args.robotwin_work_queue and not skip:
+                # One advisory lock per manifest index; recheck after taking the lock.
+                dest = pred_root / batch["task"][0] / f"episode{int(batch['source_episode_index'][0])}.mp4"
+                try:
+                    fcntl.lockf(queue, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, idx)
+                except BlockingIOError:
+                    skip = True
+                else:
+                    if dest.exists():
+                        fcntl.lockf(queue, fcntl.LOCK_UN, 1, idx)
+                        skip = True
+                    else:
+                        started = time.monotonic()
+                        print0(f"[Claim] {idx} {dest.name}")
+            if skip:
                 # Advance the same CUDA RNG draw as the original serial rollout.
                 noise_len = min(rollout_len, latents.shape[2], cond_seq.shape[1])
                 torch.randn(latents.shape[0], c_latent, noise_len, h_lat, w_lat,
                             device=latents.device, dtype=latents.dtype)
                 continue
+            if meta.get("dreamtrue"):
+                rgbd, mask = encode_render(vae, batch["render"].to(device))
+                denoiser.net.vace.condition(rgbd, mask)
+                if meta.get("pointworld_version"):
+                    from miniworld.pointworld_condition import key as motion_key
+                    values=motion_source.select([motion_key(dataset.episodes[idx])],[0],rollout_len,device)
+                    denoiser.net.motion18.condition(values,mask)
+                if meta.get("canonical_memory"):
+                    r=dataset.episodes[idx]
+                    tag=r["task"]+"__"+str(r["episode_index"])
+                    atlas.prepare(packets.inputs([tag],[0],rollout_len,device),mask)
+                if meta.get("surface_version"):
+                    inject(denoiser.net.vace,batch["surface_map"].to(device))
+                if args.memory_probe=="exclude_arm" or meta.get("local_appearance"):
+                    denoiser.net.object_memory.set_render_mask(mask)
             joint_guidance = None
             if joint_reader is not None:
                 targets = {key: value.to(device) for key, value in batch["joint_targets"].items()}
                 joint_guidance = partial(guide_joint_step, joint_reader, targets, strength=args.joint_guidance_strength)
+            if args.asset_contours:
+                from miniworld.asset_guidance import AssetGuide
+                ep=int(batch["source_episode_index"][0])
+                assert meta.get("dreamtrue") and args.episode_subset and joint_guidance is None and args.asset_strength in (.1,.3)
+                joint_guidance=AssetGuide(vae,latents[:,:,:1],mask,args.asset_contours/f"{ep}.npz",args.asset_strength)
+            if args.appearance_reference:
+                from miniworld.appearance_guidance import AppearanceGuide
+                if joint_guidance is not None or not meta.get("dreamtrue") or not args.appearance_method or args.appearance_cap is None:
+                    raise ValueError("Appearance guidance requires a separate render-conditioned run")
+                row=dataset.episodes[idx]
+                key=row["task"]+"__"+str(row["episode_index"])
+                joint_guidance=AppearanceGuide(vae,latents[:,:,:1],mask,key,args.appearance_reference,
+                                              args.appearance_method,args.appearance_cap,row)
             stream_decoder = StreamingVAEDecoder(vae)
             start = time.perf_counter()
             result = denoiser.generate_eval_latents_streaming(
@@ -448,10 +618,12 @@ def main() -> None:
                 stream_decoder=stream_decoder,
                 collect_stream_timing=args.benchmark_stream_timing,
                 joint_guidance=joint_guidance,
-                joint_guidance_start=args.joint_guidance_start,
+                joint_guidance_start=(args.appearance_start if args.appearance_reference else 13 if args.asset_contours else args.joint_guidance_start),
             )
             gen_sec = time.perf_counter() - start
             pred_latents, pred_rgb = result
+            if args.asset_contours or args.appearance_reference:
+                joint_guidance.report()
 
         if args.benchmark_stream_timing:
             row = summarize_timing(denoiser.last_eval_meta)
@@ -467,11 +639,34 @@ def main() -> None:
                 target = pred_root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 h, w = video.shape[1:3]
+                # Optional reconstruction input. The default rollout and its encoded file stay unchanged.
+                if args.appearance_cache_output:
+                    import numpy as _np
+                    if args.appearance_reference or args.joint_guidance_strength or not meta.get("dreamtrue"):
+                        raise ValueError("Only a render-only first pass may export appearance inputs")
+                    row = dataset.episodes[idx]
+                    raw_path = args.appearance_cache_output / (row["task"]+"__"+str(row["episode_index"])+".npz")
+                    raw_path.parent.mkdir(exist_ok=True,parents=True)
+                    raw_tmp = raw_path.with_suffix(f".{os.getpid()}.writing")
+                    with raw_tmp.open("wb") as fh:
+                        _np.savez(fh,bgr=video.cpu().contiguous().numpy()[...,::-1].copy(),
+                            latent=pred_latents.detach().to(torch.float16).cpu().numpy(),step=args.checkpoint,
+                            episode=row["source_episode_index"],task=row["task"])
+                    raw_tmp.replace(raw_path)
+                publish = target
+                if args.robotwin_work_queue:
+                    assert target == dest
+                    target = target.with_name(f".{target.stem}.{os.getpid()}.tmp.mp4")
                 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                                 "-s", f"{w}x{h}", "-r", str(args.save_fps), "-i", "pipe:0",
                                 "-an", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                 "-movflags", "+faststart", str(target)],
                                input=video.cpu().contiguous().numpy().tobytes(), check=True)
+                if args.robotwin_work_queue:
+                    os.link(target, publish)
+                    target.unlink()
+                    fcntl.lockf(queue, fcntl.LOCK_UN, 1, idx)
+                    print0(f"[Elapsed] idx={idx} frames={len(video)} seconds={time.monotonic()-started:.3f}")
             else:
                 write_video(os.fspath(pred_root / relative), video, fps=args.save_fps)
             print0(f"[Sample] wrote {relative}")

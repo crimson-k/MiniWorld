@@ -707,6 +707,11 @@ class DiffusionForcingDenoiser(Denoiser):
         # pre-fill the *whole* leading chunks into the KV cache. The leftover
         # ``ctx_len - n_full_ctx_frames`` frames stay in the in-flight window
         # cache capacity.
+        memory = getattr(net, "object_memory", None)
+        if memory is not None:
+            if ctx_len != 1:
+                raise ValueError("Dynamic object memory requires exactly one observed frame")
+            memory.begin_stream(latents[:, :, :1])
         n_full_ctx_chunks = ctx_len // chunk_size
         n_full_ctx_frames = n_full_ctx_chunks * chunk_size
         assert n_full_ctx_frames <= max_cache_frames, (
@@ -725,7 +730,7 @@ class DiffusionForcingDenoiser(Denoiser):
         rope_module = net.feat_rope
 
         use_cfg = float(self.cfg_scale) > 1.0
-        depth = net.depth
+        depth = getattr(net, "cache_depth", net.depth)
         cache_cond: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [None] * depth
         cache_uncond: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = [None] * depth if use_cfg else []
         cache_frames = 0
@@ -799,6 +804,8 @@ class DiffusionForcingDenoiser(Denoiser):
                 ctx_cond = cond_seq[:, :n_full_ctx_frames]
                 ctx_t = torch.zeros(b, n_full_ctx_frames, device=device, dtype=dtype)
 
+                if memory is not None:
+                    memory.select_window(0, n_full_ctx_frames, chunk_size)
                 _, kv_cond_ctx = net.forward_with_cache(
                     ctx_frames, ctx_t, ctx_cond,
                     past_kv_list=None, current_position_offset=0,
@@ -815,6 +822,8 @@ class DiffusionForcingDenoiser(Denoiser):
                     cache_uncond = list(kv_uncond_ctx)
                 cache_frames = n_full_ctx_frames
                 # Decode clean context immediately (same order as batch decode).
+                if memory is not None:
+                    memory.finish_chunk(0, ctx_frames)
                 _stream_decode_upto(n_full_ctx_frames)
 
             # --- Global AR schedule ---
@@ -840,8 +849,12 @@ class DiffusionForcingDenoiser(Denoiser):
                     effective_steps=effective_steps,
                 )
             )
+            # These decisions do not depend on network outputs. Copy once before the loop.
+            host_updates = chunk_update_mask.cpu()
+            host_next = t_next_chunk_sched.tolist()
+            host_flags = host_updates.tolist()
             valid_intervals = self._compute_fifo_valid_intervals(
-                chunk_update_mask, total_chunks, max_chunks_in_window=inflight_chunks,
+                host_updates, total_chunks, max_chunks_in_window=inflight_chunks,
             )
 
             guided_rounds = None
@@ -876,6 +889,12 @@ class DiffusionForcingDenoiser(Denoiser):
             # VAE decode is tied to schedule completion (t_next==0), not KV
             # eviction. With max_cache=0 + full inflight, the window may never
             # slide, but chunks still finish and should decode immediately.
+            # Schedule completion, not FIFO eviction or RGB decode, controls writes.
+            # Transfer the small schedule once, not a GPU scalar per denoising step.
+            atlas=getattr(getattr(net,"vace",None),"atlas",None)
+            written=0
+            if memory is not None or atlas is not None:
+                completed_by_step = (t_next_chunk_sched == 0).int().cumprod(1).sum(1).tolist()
             next_decode_ci = n_full_ctx_chunks
 
             def _decode_finished_chunks(step_idx: int) -> None:
@@ -883,7 +902,7 @@ class DiffusionForcingDenoiser(Denoiser):
                 if stream_decoder is None:
                     return
                 while next_decode_ci < total_chunks:
-                    if float(t_next_chunk_sched[step_idx, next_decode_ci]) > 0.0:
+                    if host_next[step_idx][next_decode_ci] > 0.0:
                         break
                     end_f = min((next_decode_ci + 1) * chunk_size, total_len)
                     if timing_enabled and timing_start is not None:
@@ -923,10 +942,12 @@ class DiffusionForcingDenoiser(Denoiser):
                         b, commit_frames.shape[2], device=device, dtype=dtype,
                     )
 
+                    if memory is not None:
+                        memory.select_window(gsl.start, gsl.stop, chunk_size)
                     _, kv_cond_new = net.forward_with_cache(
                         commit_frames, t_commit, commit_cond,
                         past_kv_list=cache_cond,
-                        current_position_offset=cache_frames,
+                        current_position_offset=cache_frames, render_start=gsl.start,
                         return_kv=True, chunk_size=chunk_size,
                     )
                     cache_cond = self._append_kv_cache(cache_cond, kv_cond_new)
@@ -996,10 +1017,12 @@ class DiffusionForcingDenoiser(Denoiser):
                         :, :, win_sf:win_sf + ctx_in_inflight
                     ]
 
+                if memory is not None:
+                    memory.select_window(win_sf, win_ef, chunk_size)
                 v_cond_pred, _ = net.forward_with_cache(
                     inflight_z, t_frame, inflight_cond,
                     past_kv_list=cache_cond,
-                    current_position_offset=cache_frames,
+                    current_position_offset=cache_frames, render_start=win_sf,
                     return_kv=False, chunk_size=chunk_size,
                 )
                 if use_cfg:
@@ -1013,7 +1036,9 @@ class DiffusionForcingDenoiser(Denoiser):
                 else:
                     v_uncond_pred = None
 
-                update_mask_row = chunk_update_mask[step, win_sc:win_ec]
+                if hasattr(joint_guidance,"begin_window"):
+                    joint_guidance.mem=None
+                update_mask_row = host_flags[step][win_sc:win_ec]
                 for lci in range(n_inflight):
                     if not bool(update_mask_row[lci]):
                         continue
@@ -1053,7 +1078,15 @@ class DiffusionForcingDenoiser(Denoiser):
                 if ctx_len > 0:
                     z_global[:, :, :ctx_len] = latents[:, :, :ctx_len]
 
+                if memory is not None:
+                    while memory.completed < completed_by_step[step]:
+                        ci = memory.completed
+                        s = ci * chunk_size
+                        memory.finish_chunk(ci, z_global[:, :, s:min(s + chunk_size, total_len)])
                 # Decode as soon as each leading chunk's schedule hits t=0.
+                if atlas is not None and completed_by_step[step]>written:
+                    written=completed_by_step[step]
+                    atlas.complete(z_global[:,:,:written*chunk_size])
                 _decode_finished_chunks(step)
 
             # Flush any remaining (e.g. final partial) frames for VAE.
@@ -1092,6 +1125,8 @@ class DiffusionForcingDenoiser(Denoiser):
                 return z_global, torch.cat(rgb_parts, dim=2)
             return z_global
         finally:
+            if memory is not None:
+                memory.clear()
             if stream_decoder is not None:
                 stream_decoder.end()
 
