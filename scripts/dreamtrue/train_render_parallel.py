@@ -52,6 +52,23 @@ class RenderOnly:
     def report(self,net):
         return torch.stack([net.vace.after[0].weight.detach().float().abs().sum()])
 def configure(o,model,ds,device):
+    if o.variant=='d4':
+        from miniworld.d4 import D4Data
+        assert o.initial and o.initial.name.endswith('step_00004000.pt')
+        model.requires_grad_(False)
+        return D4Data(model.net,ds,device,'train')
+    if o.variant=='dual_physics':
+        from miniworld.d15_data import D15Data
+        return D15Data(model.net,ds,device,'train')
+    if o.variant=='physx_firstview':
+        from miniworld.physx_firstview import FirstViewData
+        return FirstViewData(model.net,ds,device,'train')
+    if o.variant=='physx_transport':
+        from miniworld.physx_transport import SurfaceData
+        return SurfaceData(model.net,ds,device,'train')
+    if o.variant in ('physx18','physx_mask'):
+        from miniworld.physics_condition import Physics
+        return Physics(model.net,ds,device,o.variant,'train')
     if o.variant=='pointworld18':
         from miniworld.pointworld_condition import TrainMotion
         return TrainMotion(model,ds,device)
@@ -98,16 +115,29 @@ def save(o,meta,model,optim,step,seed,local_rng,rank,world,device):
         print('[Checkpoint] saved',path,path.stat().st_size,'elapsed',round(time.perf_counter()-start,2),flush=True)
     sync(world,device)
     return path
-def restore(ckpt,meta,model,optim,rank,device):
+def restore(ckpt,meta,model,optim,rank,device,expand_single=False):
     x=torch.load(ckpt,map_location='cpu',mmap=True,weights_only=True)
-    assert x['meta']==meta,'mismatched data or model'
+    expand=expand_single and x['meta']['world_size']==1
+    if expand:
+        assert meta['world_size']==4 and meta['global_batch_size']==16
+        assert len(x['rng_by_rank'])==1 and x['batches_seen']==x['global_step']%30*8
+    expected=dict(meta,world_size=1) if expand else meta
+    assert x['meta']==expected,'mismatched data or model'
     global_step=int(x['global_step']);seed=x['shuffle_seed']
     assert x['epoch']==global_step//30 and x['samples_seen']==global_step%30*16
     model.load_state_dict(x['model'],strict=True);optim.load_state_dict(x['optimizer'])
-    state=x['rng_by_rank'][rank]
-    rng_restore(device,state)
+    if expand and rank:
+        # The original RNG stream continues on rank zero. Use reproducible,
+        # independent noise and augmentation on the three new ranks.
+        key=(int(seed)+global_step*16+rank)%(2**63)
+        torch.manual_seed(key);random.seed(key);np.random.seed(key%(2**32))
+        aug=torch.Generator().manual_seed(key+4).get_state()
+    else:
+        state=x['rng_by_rank'][rank]
+        rng_restore(device,state)
+        aug=state['augment']
     print('RESUMED',rank,global_step,flush=True)
-    return global_step,seed,state['augment']
+    return global_step,seed,aug
 def configure_launch(o,a,launch,meta,seed):
     # All on-disk paths continue to use the original MiniWorld layout.
     settings=dict(launch)
@@ -115,9 +145,38 @@ def configure_launch(o,a,launch,meta,seed):
     for k,v in [('output_dir',o.work),('gradient_accumulation_steps',a.gradient_accumulation_steps),
                 ('num_workers',1),('pause_file',o.work/'pause.request')]:
         argv[argv.index('--'+k)+1]=str(v)
+    if o.variant=='d4':
+        argv.remove('--use_muon')
+        argv[argv.index('--lr')+1]=str(a.lr)
+        settings['frozen_checkpoint']=str(o.initial)
+        settings['init']=['--load_pretrained',str(o.initial)]
+        settings['optimizer']='AdamW'
     settings.update(args=argv,run=str(o.work),distributed=meta,paired_shuffle_seed=seed,target=o.target,save_steps=o.save,
         devices=os.environ.get('CUDA_VISIBLE_DEVICES'),compile_blocks=o.compile,vae_peer=o.peer,init_source=str(o.initial or a.load_pretrained))
+    if 'physx_version' in meta:
+        # B's historical restart and memory measurements are not part of D.
+        for name in ('startup_memory_probe','resume_step','resume_from_micro_batch',
+                     'resume_memory_probe','cache_memory_probe','shared_windows_from_step'):
+            settings.pop(name,None)
+        settings['shared_windows_from_step']=0
+        trial=os.environ.get('PHYSX_TRIAL_STATS')
+        if trial and not o.trial:
+            stats=json.loads(Path(trial).read_text())
+            assert stats['exit']==0 and ','.join(map(str,stats['gpu']))==settings['devices']
+            settings['startup_memory_probe']=stats
+        ids=list(map(int,settings['devices'].split(',')))
+        n=meta['world_size']
+        settings.update(session=o.work.parent.name,gpus=ids,dit_gpu=ids[:n],
+                        vae_gpu=ids[n:] if o.peer else ids,gradient_accumulation=a.gradient_accumulation_steps,
+                        physx_forecast=os.environ['PHYSX_FORECAST'])
+        settings['args'][argv.index('--vae_device_index')+1]=str(n if o.peer else 0)
     path=o.work/'launch.json'
+    if not o.trial and o.resume and (o.expand_single or (meta['world_size']==4 and (o.work/'launch_4gpu.json').exists())):
+        old=json.loads(path.read_text())
+        assert old['distributed']==dict(meta,world_size=1) and old['paired_shuffle_seed']==seed
+        assert old['save_steps']==o.save and old['target']==o.target and meta['world_size']==4
+        path=o.work/'launch_4gpu.json'
+        settings['resume_from_single_step']=o.resumed_step
     if path.exists():
         old=json.loads(path.read_text())
         assert o.resume and old['distributed']==meta and old['paired_shuffle_seed']==seed
@@ -147,6 +206,9 @@ def main(o):
     assert shutil.disk_usage(o.work).free>11*2**30
     launch=json.loads((o.reference/'launch.json').read_text())
     a=core.settings(launch,world,o)
+    if o.variant=='d4':
+        a.use_muon=False
+        a.lr=1.e-4
     torch.manual_seed(42)
     ds,sampler,_=core.data_plan(a,launch,rank,world,0)
     assert len(ds)==480 and not a.wandb
@@ -154,16 +216,22 @@ def main(o):
     if world>1:time.sleep(1.5*rank)
     model,vae=core.setup(a,device,enc)
     if o.initial:
-        train.load_pretrained(o.initial,model,None,strict=True,expected_digest=a.action_digest)
+        _,init_step=train.load_pretrained(o.initial,model,None,strict=True,expected_digest=a.action_digest)
+        if o.variant=='d4':assert init_step==4000,init_step
     with torch.random.fork_rng(devices=[device]):
         torch.manual_seed(42)
         hooks=configure(o,model,ds,device)
     ddp,optim=core.prepare(model,a,world>1,device)
+    if o.variant=='d4':
+        assert all(p.requires_grad==k.startswith('net.d4.') for k,p in model.named_parameters())
+        assert len(model.net.d4.layers)==8
+        print('[D4] B 4000 frozen; adapter parameters',sum(p.numel() for p in model.net.d4.parameters()),flush=True)
     meta=state_meta(a,model,hooks,world)
     torch.manual_seed(42+rank);random.seed(42+rank);np.random.seed(42+rank)
     step=0;aug=None
     if o.resume:
-        step,seed,aug=restore(o.work/'last.pt',meta,model,optim,rank,device)
+        step,seed,aug=restore(o.work/'last.pt',meta,model,optim,rank,device,o.expand_single)
+        o.resumed_step=step
     if rank==0:configure_launch(o,a,launch,meta,seed)
     sync(world,device)
     data=loader(ds,sampler,rank,aug)
@@ -189,6 +257,10 @@ def main(o):
                 optim.zero_grad(set_to_none=True)
                 loss_sum=torch.zeros((),device=device)
                 ids=[];hits=0
+                d4=getattr(model.net,'d4',None)
+                if d4 is not None: components=torch.zeros(3,device=device)
+                dual=getattr(model.net,'dual',None)
+                if dual is not None: metrics=torch.zeros(7,device=device)
                 for micro in range(a.gradient_accumulation_steps):
                     batch,encoded=next(stream);aug=batch['_aug_after']
                     ids.extend(int(Path(w[0]).parent.name.split('__')[-1].split('_')[0]) for w in batch['windows'])
@@ -201,16 +273,45 @@ def main(o):
                         with torch.autocast('cuda',dtype=torch.bfloat16):
                             hooks.train_context(model.net,batch,z,guide,mask)
                             loss=ddp(z,seq,history_len=a.history_len,return_pred=False,return_clean_mask=False)
+                        if dual is not None:
+                            if o.trial and not micro and world==1 and os.getenv('D15_PROBE'):
+                                # Probe gradients where the streams meet; never change parameters.
+                                from miniworld.dual_physics import verify_gradients
+                                verify_gradients(dual,loss)
+                            metrics+=torch.cat([loss.detach().float().view(1),dual.state_loss.detach().view(1),
+                                dual.coverage.view(1),dual.parts.detach()])/a.gradient_accumulation_steps
+                            loss=loss+hooks.weight*dual.state_loss
+                        if d4 is not None:
+                            components+=torch.cat([loss.detach().float().view(1),d4.loc.detach()])/a.gradient_accumulation_steps
+                            loss=loss+.3*d4.loc.sum()
                         (loss/a.gradient_accumulation_steps).backward()
                     loss_sum+=loss.detach().float()/a.gradient_accumulation_steps
                 grad=torch.nn.utils.clip_grad_norm_(model.parameters(),a.grad_clip,error_if_nonfinite=True)
                 if step+1==first:
                     absent=[s for s,p in model.named_parameters() if p.requires_grad and p.grad is None]
                     assert not absent,absent[:10]
+                if d4 is not None:
+                    if world>1:
+                        dist.all_reduce(components); components/=world
+                    if not rank:print('[D4] flow/read/write',components.tolist(),flush=True)
+                    if o.trial:
+                        assert all(p.grad is None for p in model.parameters() if not p.requires_grad)
+                        gs=torch.stack([torch.stack([p.weight.grad.float().norm() for p in
+                                (layer.read_key,layer.write_key,layer.kinematics[0],layer.project[-1])]) for layer in d4.layers])
+                        print('[D4] 8 layers min grad read/write/physics/project',gs.amin(0).tolist(),flush=True)
+                        assert (gs>0).all()
+                if o.trial and o.variant=='physx_firstview' and step==1:
+                    branch=model.net.firstview
+                    for name,layer in [('point',branch.encode[0]),('projection',branch.spatial[0]),('temporal',branch.temporal)]:
+                        size=layer.weight.grad.detach().float().norm().item()
+                        print('[FirstView] gradient',name,size,flush=True)
+                        assert size>0 and np.isfinite(size)
                 optim.step();step+=1
                 pause_flag=torch.tensor(int(requested[0] or (rank==0 and pause_file.exists())),device=device)
                 if world>1:
                     dist.all_reduce(loss_sum);loss_sum/=world
+                    if dual is not None:
+                        dist.all_reduce(metrics);metrics/=world
                     dist.all_reduce(pause_flag,op=dist.ReduceOp.MAX)
                     dist.all_gather_into_tensor(fixed_rank,torch.tensor(ids,device=device,dtype=torch.long))
                     assert len(set(fixed_rank.tolist()))==16
@@ -223,9 +324,13 @@ def main(o):
                 paused=bool(pause_flag.item())
                 end=time.monotonic()
                 if rank==0 or o.trial:
-                    print(f'[Train] epoch={epoch} step={step} loss={loss_sum.item():.7f} lr={optim.param_groups[0]["lr"]:.2e} seconds_per_step={end-tic:.3f} rank={rank} grad={float(grad):.6f} cached={hits} peak={torch.cuda.max_memory_reserved()//2**20}',flush=True)
-                    if meta['variant']=='pointworld18' and (o.trial or step==first or step%100==0):
-                        print('[Motion18] coefficient weight norm',float(sig[1]) if world>1 else float(hooks.report(model.net)[0]),flush=True)
+                    live_step=f" global_step={step}" if dual is not None else ""
+                    print(f'[Train] epoch={epoch} step={step}{live_step} loss={loss_sum.item():.7f} lr={optim.param_groups[0]["lr"]:.2e} seconds_per_step={end-tic:.3f} rank={rank} grad={float(grad):.6f} cached={hits} peak={torch.cuda.max_memory_reserved()//2**20}',flush=True)
+                    if dual is not None:
+                        print('[D1.5]',step,'flow/state/coverage/normalized_p,R,v,w',metrics.tolist(),
+                              'correction_norm',float(dual.correction.weight.norm()),flush=True)
+                    if meta['variant'] in ('pointworld18','physx18','physx_mask','physx_transport','physx_firstview') and (o.trial or step==first or step%100==0):
+                        print(meta['variant'],'condition weight norm',float(sig[1]) if world>1 else float(hooks.report(model.net)[0]),flush=True)
                 tic=end
                 due=step in o.save or step==o.target or step==o.trial_resume or paused
                 if due:
@@ -257,7 +362,9 @@ if __name__=='__main__':
     p.add_argument('--initial',type=Path);p.add_argument('--resume',action='store_true')
     p.add_argument('--target',type=int,required=True);p.add_argument('--save',type=int,nargs='*',default=[])
     p.add_argument('--shuffle-seed',required=True,type=int)
+    p.add_argument('--expand-single',action='store_true',help='Resume a single-rank optimizer on four ranks, preserving global batch 16')
     opt=p.parse_args()
+    if opt.expand_single:assert opt.resume and not opt.trial
     if opt.trial_resume:assert opt.trial and 0<opt.trial_resume<opt.target
     main(opt)
 

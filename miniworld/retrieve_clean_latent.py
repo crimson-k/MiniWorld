@@ -924,8 +924,11 @@ class DiffusionForcingDenoiser(Denoiser):
                     )
                     next_decode_ci += 1
 
-            for step in range(num_outer_steps):
-                win_sc, win_ec = valid_intervals[step]
+            # Record the last clean D1.5 chunk as well, after the last denoising
+            # step. Same KV eviction as earlier commits. No generated pixels change.
+            record_states=hasattr(net,'dual') and hasattr(net.dual,'trace')
+            for step in range(num_outer_steps+int(record_states)):
+                win_sc, win_ec = (total_chunks,total_chunks) if step==num_outer_steps else valid_intervals[step]
                 # Enforce: committed chunks stay inside cache coverage.
                 # win_sc should equal committed chunks count.  If win_sc < committed
                 # (shouldn't happen), clamp.
@@ -983,6 +986,7 @@ class DiffusionForcingDenoiser(Denoiser):
                             f"cache_frames={cache_frames} | step={step}/{num_outer_steps}")
                     last_win_sc += 1
 
+                if step==num_outer_steps:break
                 if win_ec <= win_sc:
                     _decode_finished_chunks(step)
                     continue

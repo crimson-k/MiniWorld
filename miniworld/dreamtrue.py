@@ -84,7 +84,7 @@ class VisualAction(nn.Module):
             nn.init.zeros_(p.bias)
         self.context=None
 
-    def condition(self,rgbd,mask):
+    def condition(self,rgbd,mask,object_mask=None):
         b,_,t,h,w=rgbd.shape
         assert mask.shape==(b,1,4*t-3,240,320) and (h,w)==(15,20)
         # Exact factorization of Conv3d([mask, rays]) for a static camera.
@@ -93,6 +93,12 @@ class VisualAction(nn.Module):
         k=self.mask_cam.weight
         stride=self.mask_cam.stride
         mask_out=F.conv3d(F.pad(mask.to(rgbd.dtype),(0,0,0,0,3,0)),k[:,:1],self.mask_cam.bias,stride)
+        if hasattr(self,"object_mask"):
+            assert object_mask is not None and object_mask.shape==mask.shape
+            obj=F.pad(object_mask.to(rgbd.dtype),(0,0,0,0,3,0))
+            mask_out=mask_out+self.object_mask(obj)
+        else:
+            assert object_mask is None
         rays=F.pad(self.rays.expand(1,-1,5,-1,-1),(0,0,0,0,3,0))
         cam=F.conv3d(rays,k[:,1:],None,stride)
         cam=torch.cat((cam[:,:,:1],cam[:,:,1:].expand(-1,-1,t-1,-1,-1)),2)

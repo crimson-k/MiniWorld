@@ -417,6 +417,27 @@ def main() -> None:
             raise ValueError("Expected a head-camera render-only Stage I checkpoint")
         dataset.render_root = args.dreamtrue_frames
         attach(denoiser.net, meta["dreamtrue"])
+        if meta.get("variant") == "d4":
+            from miniworld.d4 import D4Data
+            assert args.stream_sink_size==1 and not dataset.num_frames and args.history_len==1
+            assert args.df_chunk_size==2 and args.num_sampling_steps==24 and args.df_ardiff_step==6
+            physics_source=D4Data(denoiser.net,dataset,device,"test",meta)
+        elif meta.get("variant") == "dual_physics":
+            from miniworld.d15_data import D15Data
+            assert args.stream_sink_size==1 and not dataset.num_frames and args.history_len==1
+            assert args.df_chunk_size==2 and args.num_sampling_steps==24 and args.df_ardiff_step==6
+            physics_source=D15Data(denoiser.net,dataset,device,"test",meta)
+        elif meta.get("variant") == "physx_firstview":
+            from miniworld.physx_firstview import FirstViewData
+            assert args.stream_sink_size >= 1 and not dataset.num_frames and args.history_len == 1
+            physics_source = FirstViewData(denoiser.net,dataset,device,"test",meta)
+        elif meta.get("variant") == "physx_transport":
+            from miniworld.physx_transport import SurfaceData
+            assert args.stream_sink_size >= 1 and not dataset.num_frames and args.history_len == 1
+            physics_source = SurfaceData(denoiser.net,dataset,device,"test",meta)
+        elif meta.get("physx_version"):
+            from miniworld.physics_condition import Physics
+            physics_source=Physics(denoiser.net,dataset,device,meta["variant"],"test",meta)
         if meta.get("pointworld_version"):
             from miniworld.pointworld_condition import Forecast, attach as attach_motion, VERSION as pw_version, DIGEST as pw_digest
             if not args.pointworld_forecast or meta["pointworld_version"]!=pw_version or meta["pointworld_data"]!=pw_digest:
@@ -575,7 +596,12 @@ def main() -> None:
                 continue
             if meta.get("dreamtrue"):
                 rgbd, mask = encode_render(vae, batch["render"].to(device))
-                denoiser.net.vace.condition(rgbd, mask)
+                if meta.get("physx_version"):
+                    row=dataset.episodes[idx]
+                    tag=row["task"]+"__"+str(row["episode_index"])
+                    physics_source.apply(denoiser.net,[tag],[0],rgbd,mask)
+                else:
+                    denoiser.net.vace.condition(rgbd, mask)
                 if meta.get("pointworld_version"):
                     from miniworld.pointworld_condition import key as motion_key
                     values=motion_source.select([motion_key(dataset.episodes[idx])],[0],rollout_len,device)
@@ -622,6 +648,15 @@ def main() -> None:
             )
             gen_sec = time.perf_counter() - start
             pred_latents, pred_rgb = result
+            if meta.get("variant")=="dual_physics":
+                import numpy as np_d15
+                body=denoiser.net.dual
+                trajectory=torch.cat(body.trace,dim=1)[0].float().cpu().numpy()
+                assert trajectory.shape==(4*rollout_len-3,18) and np_d15.isfinite(trajectory).all()
+                folder=Path(args.sample_dir)/'physical_states'
+                folder.mkdir(exist_ok=True,parents=True)
+                with (folder/(tag+'.npz')).open('wb')as f:
+                    np_d15.savez(f,state=trajectory,disabled=body.disable_correction,checkpoint=str(args.checkpoint))
             if args.asset_contours or args.appearance_reference:
                 joint_guidance.report()
 

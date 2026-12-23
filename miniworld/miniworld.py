@@ -207,6 +207,8 @@ class Attention(nn.Module):
         attn_mask: Optional[Tensor | int] = None,
         past_kv: Optional[Tuple[Tensor, Tensor]] = None,
         return_kv: bool = False,
+        surface=None,
+        physical=None,
     ):
         B, N, C = x.shape
         in_dtype = x.dtype
@@ -224,6 +226,18 @@ class Attention(nn.Module):
             k = torch.cat([k_past.to(dtype=k.dtype, device=k.device), k], dim=-2)
             v = torch.cat([v_past.to(dtype=v.dtype, device=v.device), v], dim=-2)
 
+        if surface is not None:
+            from .physx_transport import transport_values
+            transported, mass = transport_values(v, surface)
+        if physical is not None:
+            # Append 8 positive and optional temporal exclusion channels in
+            # FlashAttention without allocating 16 dense 9600x9600 matrices.
+            # Keep cached K/V and RoPE at the original 72 dimensions.
+            pq,pk=physical
+            assert q.shape[-1]==72 and k.size(2)==pk.size(1)
+            q=torch.cat([q,(pq[:,None]/self.scale).expand(-1,self.num_heads,-1,-1).to(q.dtype)],-1)
+            k=torch.cat([k,pk[:,None].expand(-1,self.num_heads,-1,-1).to(k.dtype)],-1)
+            v=F.pad(v,(0,pq.size(-1)))
         if isinstance(attn_mask, int):
             # Every query in a chunk sees all tokens through the end of that chunk.
             # Unmasked FlashAttention on those prefixes implements the same mask.
@@ -233,22 +247,27 @@ class Attention(nn.Module):
             chunk_outputs = []
             for start in range(0, N, attn_mask):
                 end = start + attn_mask
-                chunk_outputs.append(flash_attn_func(q[:, start:end], k[:, :end], v[:, :end], causal=False))
+                chunk_outputs.append(flash_attn_func(q[:, start:end], k[:, :end], v[:, :end], causal=False, softmax_scale=self.scale if physical is not None else None))
             x = torch.cat(chunk_outputs, dim=1).transpose(1, 2)
         elif attn_mask is None and past_kv is None:
             # flash-attn fast path expects (B, N, num_heads, head_dim)
             q = q.transpose(1, 2).to(torch.bfloat16)
             k = k.transpose(1, 2).to(torch.bfloat16)
             v = v.transpose(1, 2).to(torch.bfloat16)
-            x = flash_attn_func(q, k, v, causal=False).transpose(1, 2)
+            x = flash_attn_func(q, k, v, causal=False, softmax_scale=self.scale if physical is not None else None).transpose(1, 2)
         else:
-            x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask,
+                        scale=self.scale if physical is not None else None)
+        if physical is not None:
+            x=x[...,:self.head_dim]
 
         x = x.transpose(1, 2).reshape(B, N, C).to(in_dtype)
+        if surface is not None:
+            # Replace the attention contribution in the matched object area.
+            x = x * (1 - mass.to(x.dtype)) + transported.to(x.dtype)
         x = self.proj_drop(self.proj(x))
-        if return_kv:
-            return x, (k_current, v_current)
-        return x
+        result = (x, (k_current, v_current)) if return_kv else x
+        return (result, transported) if surface is not None else result
 
 
 # --------------------------------------------------------------------------- #
@@ -550,6 +569,9 @@ class MiniWorldBlock(nn.Module):
         attn_mask: Optional[Tensor | int] = None,
         past_kv: Optional[Tuple[Tensor, Tensor]] = None,
         return_kv: bool = False,
+        surface=None,
+        physical=None,
+        object_io=None,
     ):
         mod = self.modulation(emb, shared_mod, pose_mod)
         token_shape = x.shape
@@ -565,17 +587,22 @@ class MiniWorldBlock(nn.Module):
             attn_mask=attn_mask,
             past_kv=past_kv,
             return_kv=return_kv,
+            surface=surface, physical=physical,
         )
+        if surface is not None:
+            attn_result, transported = attn_result
         if return_kv:
             attn_out, new_kv = attn_result
         else:
             attn_out, new_kv = attn_result, None
         x = x + gate_msa * attn_out.reshape_as(x)
+        if object_io is not None:
+            adapter, *args = object_io
+            x = adapter(x, emb, *args)
         x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         x = x.reshape(token_shape)
-        if return_kv:
-            return x, new_kv
-        return x
+        result = (x, new_kv) if return_kv else x
+        return (result, transported) if surface is not None else result
 
 
 class FinalLayer(nn.Module):
@@ -942,8 +969,31 @@ class MiniWorldModel(nn.Module):
         branch = getattr(self, "vace", None)
         if branch is not None:
             control = branch.initial(x, 0)
+        rigid = getattr(self, "rigid", None)
+        surface = getattr(self, "firstview", rigid)
+        if hasattr(self, "firstview"):
+            x = self.firstview.inject(x, 0)
+        physical=None
         for index, block in enumerate(self.blocks):
-            if self.use_checkpoint and index % getattr(self, "checkpoint_stride", 1) == 0:
+            if index==16 and hasattr(self,'dual'):
+                x,physical=self.dual(x)
+            if physical is not None:
+                args=(x,emb_tok,shared_mod_tok,pose_mod_tok,self.feat_rope,attn_mask)
+                if self.use_checkpoint and index % self.checkpoint_stride == 0:
+                    x=checkpoint(block,*args,physical=physical,use_reentrant=False)
+                else:
+                    x=block(*args,physical=physical)
+            elif 10 <= index < 18 and hasattr(self, "d4"):
+                x = block(x, emb_tok, shared_mod_tok, pose_mod_tok, self.feat_rope, attn_mask,
+                          object_io=(self.d4,index-10,0,0,False,chunk_size))
+            elif index == 17 and surface is not None:
+                routes = surface.window(0, grid_t)
+                x, transported = block(x, emb_tok, shared_mod_tok, pose_mod_tok,
+                                       self.feat_rope, attn_mask, surface=routes[:4])
+                if rigid is not None:
+                    features = rigid.appearance(transported, routes)
+                    x = x + features
+            elif self.use_checkpoint and (x.requires_grad or not hasattr(self, "d4")) and index % getattr(self, "checkpoint_stride", 1) == 0:
                 x = checkpoint(
                     block, x, emb_tok, shared_mod_tok, pose_mod_tok, self.feat_rope, attn_mask,
                     use_reentrant=True,
@@ -965,7 +1015,10 @@ class MiniWorldModel(nn.Module):
                 x = self.object_memory.read(x, index)
 
         # final layer uses the per-frame(-broadcast) timestep embedding
-        x = self.final_layer(x, emb_tok)
+        if rigid is not None:
+            x = rigid.finish(x, emb_tok, self.final_layer, features, routes)
+        else:
+            x = self.final_layer(x, emb_tok)
         x = self.unpatchify(x)
         return x
 
@@ -1043,15 +1096,34 @@ class MiniWorldModel(nn.Module):
         if branch is not None:
             # Absolute action index stays distinct from the sliding RoPE offset.
             control = branch.initial(x, render_start)
+        rigid = getattr(self, "rigid", None)
+        surface = getattr(self, "firstview", rigid)
+        if hasattr(self, "firstview"):
+            x = self.firstview.inject(x, render_start)
+        physical=None
         for idx, block in enumerate(self.blocks):
-            out = block(
-                x, emb_tok, shared_mod_tok, pose_mod_tok, feat_rope_current, attn_mask,
-                past_kv_list[idx], return_kv,
-            )
+            if idx==16 and hasattr(self,'dual'):
+                x,physical=self.dual(x,render_start,current_position_offset,return_kv)
+            if 10 <= idx < 18 and hasattr(self, "d4") and not reconstruct:
+                out = block(x, emb_tok, shared_mod_tok, pose_mod_tok, feat_rope_current, attn_mask,
+                            past_kv_list[idx], return_kv,
+                            object_io=(self.d4,idx-10,render_start,current_position_offset,return_kv,chunk_size))
+            elif idx == 17 and surface is not None:
+                routes = surface.window(render_start, grid_t_cur)
+                out, transported = block(x, emb_tok, shared_mod_tok, pose_mod_tok, feat_rope_current,
+                                         attn_mask, past_kv_list[idx], return_kv, surface=routes[:4])
+            else:
+                out = block(
+                    x, emb_tok, shared_mod_tok, pose_mod_tok, feat_rope_current, attn_mask,
+                    past_kv_list[idx], return_kv, physical=physical,
+                )
             if return_kv:
                 x, new_kv_list[idx] = out
             else:
                 x = out
+            if idx == 17 and rigid is not None:
+                features = rigid.appearance(transported, routes)
+                x = x + features
             if branch is not None and idx in branch.layers:
                 j = branch.layers.index(idx)
                 result = branch.blocks[j](control, emb_tok, shared_mod_tok, pose_mod_tok,
@@ -1066,7 +1138,10 @@ class MiniWorldModel(nn.Module):
             if hasattr(self, "object_memory") and idx in self.vace.layers:
                 x = self.object_memory.read(x, idx, reconstruct=reconstruct)
 
-        x = self.final_layer(x, emb_tok)
+        if rigid is not None:
+            x = rigid.finish(x, emb_tok, self.final_layer, features, routes)
+        else:
+            x = self.final_layer(x, emb_tok)
         c_out = self.out_channels
         x_vid = x.reshape(b, grid_t_cur, grid_h, grid_w, p_t, p_h, p_w, c_out)
         x_vid = torch.einsum("nthwpqrc->nctphqwr", x_vid)

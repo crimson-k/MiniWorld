@@ -81,7 +81,9 @@ def setup(a,device,encoder=None):
     return model,vae
 def prepare(model,a,distributed,device):
     model.train()
-    optim=train.build_optimizer(a,model)
+    if hasattr(model.net,'d4'):
+        optim=torch.optim.AdamW(model.net.d4.parameters(),lr=a.lr,weight_decay=a.weight_decay,fused=True)
+    else:optim=train.build_optimizer(a,model)
     assert {id(p)for p in model.parameters()if p.requires_grad}=={id(p)for g in optim.param_groups for p in g['params']}
     if a.wm_compile_blocks:
         for block in [*model.net.blocks,*model.net.vace.blocks]:block.compile(dynamic=False)
